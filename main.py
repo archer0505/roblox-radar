@@ -1,148 +1,222 @@
-"""Undervisited Radar entry: rank small games likeliest to pass 100,000 visits in 30 days.
+#!/usr/bin/env python3
+"""Undervisited Radar: rank the Roblox games most likely to break out.
 
-Model: ensemble of (a) logistic regression for P(breakout) and (b) ridge regression
-for log future-30-day visits, both fitted on the 12 public practice snapshots.
-Features capture recent level, growth slope, spike-vs-baseline, favorites share,
-session length, age, and snapshot context (established games' drift reveals the
-kind of week: viral / normal / quiet / nothing-breaks-out). When established
-games drift down hard, the week is a no-breakout week and the answer is empty.
-Deterministic, standard library only.
+Reads one snapshot JSON from /input/<id>.in and writes {"ranked": [...]}
+to /output/<id>.out. A game is eligible under 25,000 visits and breaks
+out if it reaches 100,000 visits within 30 days after the snapshot.
+
+Approach, fitted on the kit's 12 practice snapshots (2,325 eligible
+games, 68 breakouts) and validated leave-one-snapshot-out:
+  * Week kind is inferred from the median log-slope of established games
+    (visits >= 25,000): viral weeks drift up (~+0.027/day), quiet weeks
+    drift down, and weeks where nothing breaks out drift down hardest
+    (~-0.023/day). Below -0.017/day with no strong candidate, the answer
+    is an empty list.
+  * Each eligible game gets 30 features: recent level (means/medians,
+    spike-trimmed), growth slopes (raw, recent, winsorized, relative to
+    the week), an exponential 30-day projection vs the visits still
+    needed, spike shape (top-2-day share, peak age, post-peak slope),
+    favorites share, session length, age, and interactions (young-game
+    level, level x week drift, slope x staying power).
+  * Two linear models score every game: logistic regression for
+    P(breakout) and ridge regression for log(future visits / needed).
+    Ranking uses the average of their within-snapshot z-scores.
+  * How many picks to list maximizes the expected score under the
+    1/log2(rank+1) formula, given the pick probabilities and a prior
+    over the week's breakout count implied by the week drift (viral
+    weeks always list 10; quiet weeks list only strong candidates).
+
+Deterministic, standard library only, no network.
 """
+
 import json
 import math
 import os
 import statistics as st
+import sys
 
-def slope(vals):
-    n = len(vals)
-    if n < 2: return 0.0
-    xs = list(range(n)); ys = [math.log(v + 1) for v in vals]
-    mx = sum(xs) / n; my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den if den else 0.0
-def clamp(x, lo, hi): return max(lo, min(hi, x))
+# Fitted on the 12 practice snapshots. Feature order matches features().
+MU = [4.712229, 4.727516, 4.624823, 4.084461, 4.388164, 0.015264, 0.013634,
+      0.01216, 0.01634, 0.007337, -2.825924, -3.362928, 0.052467, 13.89871,
+      3.651685, 8.060291, 1.620731, 0.343549, 0.420215, -0.075144, 0.175598,
+      0.979082, 0.256344, -0.001076, -0.051728, 0.881729, 0.008518,
+      0.023321, 0.867821, 0.464385]
+SD = [1.546112, 1.571009, 1.50224, 1.926898, 1.578901, 0.086749, 0.128244,
+      0.066781, 0.083101, 0.13466, 2.445748, 1.620323, 0.029847, 7.748136,
+      1.480906, 1.31499, 2.09033, 0.231972, 0.362476, 0.132301, 1.01543,
+      1.879475, 0.436614, 0.01875, 0.929793, 2.087451, 0.051872, 0.135048,
+      0.8429, 0.187558]
+W_LOGIT = [-6.158094, 0.369359, 0.292568, 0.157429, 0.170755, -0.106135,
+           0.137152, -0.157663, 0.403001, 0.053633, -0.424476, 0.442725,
+           0.348993, 0.570258, 0.412552, -0.555214, 0.187649, -0.119095,
+           -0.369905, -0.045023, 0.485942, 0.309908, -0.330696, -0.142817,
+           0.396855, 0.296238, 0.703064, 0.064729, 0.125038, -0.205458,
+           0.453371]
+W_RIDGE = [-3.437512, 0.3698, 0.275712, 0.156152, 0.032945, -0.105468,
+           0.032098, -0.079136, 0.197655, 0.039436, -0.21426, 0.195813,
+           0.485658, 0.08261, 0.085673, -0.296016, 0.152343, -0.721809,
+           -0.007765, -0.037455, 0.171873, 0.103643, -0.170615, 0.022666,
+           -0.026276, 0.12683, 0.721326, 0.099204, 0.067758, -0.043136,
+           0.129917]
 
-def snapshot_context(games):
-    big = [g for g in games if g['visits'] >= 25000]
-    L = len(games[0]['daily_visits'])
-    if big:
-        big_slope = st.median([slope(g['daily_visits']) for g in big])
-        tot = [sum(g['daily_visits'][d] for g in big) for d in range(L)]
-        h = L // 2
-        big_ratio = sum(tot[h:]) / max(1, sum(tot[:h]))
-    else:
-        big_slope, big_ratio = 0.0, 1.0
-    gr = []
-    for g in games:
-        d = g['daily_visits']
-        if len(d) >= 11:
-            a, b = sum(d[-3:]) / 3, sum(d[-7:-3]) / 4
-            if b >= 20: gr.append(a / b)
-    med_growth = st.median(gr) if gr else 1.0
-    elig = [g for g in games if g['visits'] < 25000]
-    cand = sum(1 for g in elig if sum(g['daily_visits'][-3:]) / 3 > 400 and slope([x for x in g['daily_visits'] if x > 0][-7:]) > 0.05)
-    return big_slope, big_ratio, med_growth, cand
 
-def features(g, ctx):
-    d = g['daily_visits']; v = g['visits']; age = g['days_since_release']
-    nz = [x for x in d if x > 0] or [0]
-    last3 = sum(d[-3:]) / min(3, len(d)); last1 = d[-1]
-    last7 = sum(d[-7:]) / min(7, len(d))
-    prev3 = sum(d[-6:-3]) / 3 if len(d) >= 6 else last3
-    need = max(1, 100000 - v)
-    s_recent = clamp(slope(nz[-7:]), -0.5, 0.6); s_all = clamp(slope(nz), -0.5, 0.6)
-    base = st.median(d[:11]) if age >= 14 and len(d) >= 14 else None
-    spike = math.log(max(d[-3:]) / max(20.0, base)) if base is not None else 0.0
-    favr = g['favorites'] / max(1, v); sess = g['avg_session_min']
-    big_slope, big_ratio, med_growth, cand = ctx
-    diffs = [math.log(nz[i] + 1) - math.log(nz[i-1] + 1) for i in range(1, len(nz))]
-    vol = st.pstdev(diffs) if len(diffs) > 1 else 0.0
+def cap(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+
+def slope_of(daily):
+    """Least-squares slope of log daily visits over days with visits > 0."""
+    pts = [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
+    if len(pts) < 3:
+        return 0.0
+    n = len(pts)
+    mx = sum(p[0] for p in pts) / n
+    my = sum(p[1] for p in pts) / n
+    den = sum((p[0] - mx) ** 2 for p in pts)
+    if not den:
+        return 0.0
+    return sum((p[0] - mx) * (p[1] - my) for p in pts) / den
+
+
+def week_drift(games):
+    """Median log-slope of established games: the week's platform drift."""
+    est = [slope_of(g["daily_visits"]) for g in games if g["visits"] >= 25000]
+    if not est:
+        est = [slope_of(g["daily_visits"]) for g in games]
+    return st.median(est) if est else 0.0
+
+
+def features(g, est):
+    d = g["daily_visits"]
+    n = len(d)
+    need = 100000 - g["visits"]
+    last3 = sum(d[-3:]) / min(3, n)
+    last7 = sum(d[-7:]) / min(7, n)
+    prev3 = sum(d[-4:-1]) / 3 if n >= 4 else last3
+    sl = cap(slope_of(d), -0.35, 0.4)
+    sl7 = cap(slope_of(d[-7:]), -0.35, 0.4)
+    sl_first = cap(slope_of(d[:7]), -0.35, 0.4) if n >= 10 else sl
+    gg = math.exp(cap(sl, -0.05, 0.22))
+    proj = last3 * sum(gg ** t for t in range(1, 31))
+    med = st.median(d) if d else 0
+    med7 = st.median(d[-7:])
+    srt = sorted(d, reverse=True)
+    top2_share = (srt[0] + (srt[1] if n > 1 else 0)) / max(sum(d), 1)
+    peak_i = max(range(n), key=lambda i: d[i])
+    peak_age = (n - 1) - peak_i
+    post_peak = cap(slope_of(d[peak_i:]), -0.6, 0.6) if peak_age >= 2 else 0.0
+    last7_ex = (sum(d[-7:]) - max(d[-7:])) / max(min(7, n) - 1, 1)
+    first7_ex = ((sum(d[:7]) - max(d[:7])) / max(min(7, n) - 1, 1)
+                 if n >= 10 else last7_ex)
+    wcap = max(med * 4, 10)
+    sl_w = cap(slope_of([min(v, wcap) for v in d]), -0.35, 0.4)
+    fav = g["favorites"] / max(g["visits"], 1)
+    sess = g["avg_session_min"]
+    age = g["days_since_release"]
+    ups = [1 if d[i] > d[i - 1] else 0
+           for i in range(max(1, n - 10), n) if d[i - 1] > 0]
+    consist = sum(ups) / len(ups) if ups else 0.5
     return [
-        math.log1p(last3), math.log1p(last1), math.log1p(last7), math.log1p(v),
-        s_recent, s_all, s_recent - s_all,
-        clamp(math.log((last3 + 1) / (prev3 + 1)), -2, 2),
-        clamp(spike, -1, 4), 1.0 if spike > math.log(8) else 0.0,
-        favr * 10, sess / 10.0, math.log(age),
-        1.0 if age >= 90 else 0.0, 1.0 if age <= 2 else 0.0, 1.0 if age < 14 else 0.0,
-        clamp(math.log(last3 * 30 / need + 1e-9), -6, 2),
-        s_recent * favr * 10, s_recent * sess / 10.0,
-        big_slope * 10, math.log(big_ratio), math.log(med_growth),
-        s_recent * math.log(med_growth) * 10,
-        clamp(math.log((last1 + 1) / (last3 + 1)), -2, 2),
-        clamp(math.log((max(d) + 1) / (last3 + 1)), -1, 4),
-        vol, len(nz) / 14.0, v / 25000.0,
-        math.log1p(nz[0]), favr * sess,
-        s_recent * s_recent, math.log1p(last3) ** 2 / 10,
-        cand / 10.0,
+        math.log1p(last3), math.log1p(d[-1]), math.log1p(last7),
+        math.log1p(med7), math.log1p(last7_ex),
+        sl, sl7, sl_w, sl - est, sl7 - sl_first,
+        math.log((proj + 1) / need), math.log((last3 * 30 + 1) / need),
+        fav, sess, math.log1p(age), math.log1p(g["visits"]),
+        math.log(max(max(d), 1) / max(med, 1)), top2_share,
+        peak_age / 13.0, post_peak,
+        math.log((d[-1] + 1) / (prev3 + 1)),
+        math.log((last7_ex + 1) / (first7_ex + 1)),
+        1.0 if age < 14 else 0.0, est,
+        math.log1p(last3) * est * 10,
+        math.log1p(last3) if age < 7 else 0.0,
+        sl * fav * 10, sl * sess / 10, fav * sess,
+        consist,
     ]
 
 
-LOGREG_W = [-7.009652, 0.518795, 0.631253, 0.088234, 0.244854, 0.026047, 0.856457, -0.770982, 0.348545, 0.253656, -0.15546, 0.936223, 0.7876, -0.372181, -0.795564, -0.282841, -0.280398, 0.532109, -0.201548, 0.023436, 0.882065, -0.128649, -0.060197, 0.261663, 0.621647, -0.249396, -0.751086, 0.122729, -0.023339, -0.209564, -0.720214, -0.69243, 0.164234, 0.03807]
-LOGREG_MU = [4.712229, 4.727516, 4.624823, 8.060291, 0.015653, 0.01609, -0.000437, 0.261912, 0.205559, 0.053333, 0.524672, 1.389871, 3.572775, 0.322151, 0.056344, 0.256344, -3.321528, 0.010074, 0.027298, -0.01043, 0.071777, -0.006847, 0.018749, 0.015287, 0.531269, 0.295145, 0.852258, 0.246005, 4.549704, 0.867821, 0.022361, 2.459556, 2.152086]
-LOGREG_SD = [1.546112, 1.571009, 1.50224, 1.31499, 0.148716, 0.09917, 0.10514, 0.798431, 0.848366, 0.224697, 0.29847, 0.774814, 1.581743, 0.4673, 0.230585, 0.436614, 1.540707, 0.08914, 0.246527, 0.184698, 0.14264, 0.072157, 0.108374, 0.304978, 0.51621, 0.22693, 0.287697, 0.255202, 1.554526, 0.8429, 0.053992, 1.428359, 0.631163]
-RIDGE_W = [8.00947, 1.21135, 1.179761, 0.036088, -0.111296, -0.065428, 0.180663, -0.262949, 0.158478, -0.01628, -0.213426, 0.112864, 0.096196, 0.033392, -0.052643, 0.089979, -0.039423, 0.201306, 0.006401, 0.121736, 0.154763, -0.01886, -0.03985, 0.07214, -0.063835, -0.058478, -0.22576, 0.124204, 0.045624, -0.395069, -0.085333, -0.176533, -0.633367, -0.007608]
-RIDGE_MU = [4.712229, 4.727516, 4.624823, 8.060291, 0.015653, 0.01609, -0.000437, 0.261912, 0.205559, 0.053333, 0.524672, 1.389871, 3.572775, 0.322151, 0.056344, 0.256344, -3.321528, 0.010074, 0.027298, -0.01043, 0.071777, -0.006847, 0.018749, 0.015287, 0.531269, 0.295145, 0.852258, 0.246005, 4.549704, 0.867821, 0.022361, 2.459556, 2.152086]
-RIDGE_SD = [1.546112, 1.571009, 1.50224, 1.31499, 0.148716, 0.09917, 0.10514, 0.798431, 0.848366, 0.224697, 0.29847, 0.774814, 1.581743, 0.4673, 0.230585, 0.436614, 1.540707, 0.08914, 0.246527, 0.184698, 0.14264, 0.072157, 0.108374, 0.304978, 0.51621, 0.22693, 0.287697, 0.255202, 1.554526, 0.8429, 0.053992, 1.428359, 0.631163]
-
-ALPHA = 0.25  # weight on logistic score; rest on ridge score (z-scored within snapshot)
+def linear(weights, x):
+    return weights[0] + sum(
+        weights[j + 1] * (x[j] - MU[j]) / SD[j] for j in range(len(x)))
 
 
-def lin(w, mu, sd, feats):
-    return w[0] + sum(w[j + 1] * (feats[j] - mu[j]) / sd[j] for j in range(len(feats)))
+def breakout_prior(est):
+    """Prior over the week's breakout count, from the platform drift."""
+    if est > 0.015:
+        return [(14, 1.0)]                      # viral: more than 10
+    if est > -0.003:
+        return [(4, 0.25), (6, 0.5), (8, 0.25)]  # normal
+    return [(2, 0.3), (3, 0.4), (4, 0.3)]        # quiet
 
 
-def zscores(vals):
-    if not vals:
-        return []
-    m = sum(vals) / len(vals)
-    var = sum((v - m) ** 2 for v in vals) / len(vals)
-    s = math.sqrt(var) or 1.0
-    return [(v - m) / s for v in vals]
-
-
-def rank_snapshot(snap):
-    games = snap.get("games", [])
-    eligible = [g for g in games if g.get("visits", 0) < 25000]
-    if not eligible:
-        return []
-    ctx = snapshot_context(games)
-    big_slope = ctx[0]
-    # No-breakout weeks: established games drift down hard (practice: <= -0.0218,
-    # vs >= -0.0118 for quiet weeks). Empty list is the only passing answer there.
-    if big_slope < -0.017 and len(games) >= 50:
-        return []
-    feats = [features(g, ctx) for g in eligible]
-    logit = [lin(LOGREG_W, LOGREG_MU, LOGREG_SD, f) for f in feats]
-    ridge = [lin(RIDGE_W, RIDGE_MU, RIDGE_SD, f) for f in feats]
-    zl, zr = zscores(logit), zscores(ridge)
-    scored = sorted(
-        ((ALPHA * zl[i] + (1 - ALPHA) * zr[i], eligible[i]["id"]) for i in range(len(eligible))),
-        key=lambda t: (-t[0], t[1]),
-    )
-    # Picks by week kind inferred from established-game drift:
-    # viral weeks have 11-18 breakouts (take 10), normal 4-8, quiet 2-4.
-    if big_slope > 0.015:
-        k = 10
-    elif big_slope > -0.002:
-        k = 8
-    else:
-        k = 7
-    return [gid for _, gid in scored[:k]]
-
-
-def main():
-    inp = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out, exist_ok=True)
-    for name in sorted(os.listdir(inp)):
-        if not name.endswith(".in"):
+def rank(games):
+    est = week_drift(games)
+    scored = []
+    for g in games:
+        if g["visits"] >= 25000:
             continue
-        with open(os.path.join(inp, name), encoding="utf-8") as fh:
-            snap = json.load(fh)
-        answer = {"ranked": rank_snapshot(snap)}
-        with open(os.path.join(out, name[:-3] + ".out"), "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(answer, separators=(",", ":")) + "\n")
+        x = features(g, est)
+        s_log = linear(W_LOGIT, x)
+        s_rid = linear(W_RIDGE, x)
+        p = 1.0 / (1.0 + math.exp(-cap(s_log, -30, 30)))
+        scored.append([g["id"], p, s_log, s_rid])
+    if not scored:
+        return []
+    # Ensemble rank: average of within-snapshot z-scores.
+    for col in (2, 3):
+        vals = [s[col] for s in scored]
+        mu = st.mean(vals)
+        sd = st.pstdev(vals) or 1.0
+        for s in scored:
+            s[col] = (s[col] - mu) / sd
+    scored.sort(key=lambda s: (-(s[2] + s[3]), s[0]))
+    # A week drifting down this hard with no strong candidate is a week
+    # where nothing breaks out: an empty list is the only passing answer.
+    if est < -0.017 and max(s[1] for s in scored) < 0.30:
+        return []
+    # Pick count maximizing expected score: extra picks earn their
+    # probability-weighted rank value but grow the denominator once the
+    # list is longer than the week's breakout count.
+    weights = [1.0 / math.log2(i + 2) for i in range(10)]
+    idcg = [sum(weights[:k]) for k in range(11)]
+    prior = breakout_prior(est)
+    best_k, best_v = 0, 0.0
+    for k in range(1, min(10, len(scored)) + 1):
+        num = sum(scored[i][1] * weights[i] for i in range(k))
+        v = sum(pr * num / idcg[max(k, min(t, 10))] for t, pr in prior)
+        if v > best_v:
+            best_v, best_k = v, k
+    return [s[0] for s in scored[:best_k]]
+
+
+def solve(snapshot):
+    return {"ranked": rank(snapshot["games"])}
+
+
+def main(argv):
+    if len(argv) >= 3:
+        jobs = [(argv[1], argv[2])]
+    elif len(argv) == 2 and os.path.isfile(argv[1]):
+        jobs = [(argv[1], None)]
+    elif os.path.isdir("/input"):
+        jobs = [(os.path.join("/input", f),
+                 os.path.join("/output", f[:-3] + ".out"))
+                for f in sorted(os.listdir("/input")) if f.endswith(".in")]
+    else:
+        jobs = [(None, None)]
+    for src, dst in jobs:
+        if src is None:
+            snapshot = json.load(sys.stdin)
+        else:
+            with open(src, "r", encoding="utf-8-sig") as fh:
+                snapshot = json.load(fh)
+        answer = json.dumps(solve(snapshot), separators=(",", ":")) + "\n"
+        if dst is None:
+            sys.stdout.write(answer)
+        else:
+            os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+            with open(dst, "w", encoding="utf-8") as fh:
+                fh.write(answer)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv)
